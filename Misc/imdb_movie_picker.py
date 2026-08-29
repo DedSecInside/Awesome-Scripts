@@ -2,72 +2,117 @@ import requests
 import random
 import json
 import sqlite3
+import os
+import sys
+
+# Use an environment variable for the OMDb API key if available.
+# If not set, this falls back to the key present in the original file.
+API_KEY = os.getenv("OMDB_API_KEY", "6096630")
+
 
 def does_movie_exist(conn, imdb_id):
     """
-    Return true if the movie already exists.
+    Return True if the movie already exists in the movies_watched table.
 
     Args:
-        conn: (todo): write your description
-        imdb_id: (str): write your description
+        conn: sqlite3.Connection
+        imdb_id: (str) IMDb ID like 'tt0123456'
     """
-  c = conn.cursor()
-  c.execute('SELECT * FROM movies_watched WHERE imdb_id=' + '"' +  imdb_id + '"')
-  return c.fetchone()
+    c = conn.cursor()
+    c.execute('SELECT 1 FROM movies_watched WHERE imdb_id=?', (imdb_id,))
+    return c.fetchone() is not None
+
 
 def get_a_movie(conn):
     """
-    Get movie movie by movie id.
+    Fetch a random movie from OMDb by generating a random IMDb ID and
+    querying the OMDb API until a valid movie (Response == 'True') is found
+    that isn't already recorded in the DB.
 
     Args:
-        conn: (str): write your description
+        conn: sqlite3.Connection
+
+    Returns:
+        dict: The movie JSON returned by OMDb.
     """
-  id = str(random.randint(0,9999999))
-  imdb_id =  "tt" + id.rjust(7, '0')
-  if does_movie_exist(conn, imdb_id):
-    return get_a_movie(conn)
-  movies = json.loads(requests.get("http://www.omdbapi.com/?i=" + imdb_id + "&apikey=6096630").text)
-  if len(movies.keys()) < 3:
-    return get_a_movie(conn)
-  return movies
+    while True:
+        id_num = str(random.randint(0, 9999999)).rjust(7, '0')
+        imdb_id = "tt" + id_num
+
+        if does_movie_exist(conn, imdb_id):
+            # Skip movies we've already saved
+            continue
+
+        try:
+            resp = requests.get(f"http://www.omdbapi.com/?i={imdb_id}&apikey={API_KEY}", timeout=5)
+            resp.raise_for_status()
+            movie = resp.json()
+        except Exception:
+            # network error or invalid json; try again
+            continue
+
+        # OMDb returns {"Response":"False","Error":"..."} for not found
+        if movie.get("Response", "False") != "True":
+            continue
+
+        # Basic validity check
+        if not movie.get('Title') or not movie.get('imdbID'):
+            continue
+
+        return movie
+
 
 def create_table_if_not_exists(conn):
     """
-    Creates the table if it doesn t exist.
+    Create movies_watched table if it doesn't exist.
+    """
+    c = conn.cursor()
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS movies_watched (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            imdb_id TEXT UNIQUE
+        );
+        """
+    )
+    conn.commit()
 
-    Args:
-        conn: (todo): write your description
-    """
-  c = conn.cursor()
-  c.execute(
-    """
-      CREATE TABLE IF NOT EXISTS movies_watched (id INTEGER PRIMARY KEY AUTOINCREMENT, imdb_id INTEGER);
-    """
-  )
-  conn.commit()
 
 def insert_into_table(conn, imdb_id):
     """
-    Inserts a new table into the database.
+    Insert an imdb_id into the movies_watched table (ignores duplicates).
+    """
+    c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO movies_watched (imdb_id) VALUES (?)", (imdb_id,))
+    conn.commit()
 
-    Args:
-        conn: (todo): write your description
-        imdb_id: (str): write your description
-    """
-  c = conn.cursor()
-  c.execute(
-    """
-      INSERT INTO movies_watched (imdb_id) VALUES (""" + '"' +  imdb_id + '"' + """);
-    """
-  )
-  conn.commit()
 
-conn = sqlite3.connect('movie.db')
-create_table_if_not_exists(conn)
-movie = get_a_movie(conn)
-print(movie)
-name, rating, id = movie['Title'], movie['imdbRating'], movie['imdbID']
-movie = input("Do you like this movie? Name: " + name + " Rating: " + rating + " Id: " + id)
-if movie and movie.lower()[0] == 'y':
-  insert_into_table(conn, id)
-conn.close()
+def main():
+    db_path = os.getenv('MOVIE_DB_PATH', 'movie.db')
+    conn = sqlite3.connect(db_path)
+    create_table_if_not_exists(conn)
+
+    movie = get_a_movie(conn)
+
+    # Print a compact summary for debugging
+    print(json.dumps(movie, indent=2))
+
+    title = movie.get('Title', 'Unknown')
+    rating = movie.get('imdbRating', 'N/A')
+    imdb_id = movie.get('imdbID', '')
+
+    try:
+        choice = input(f"Do you like this movie? Name: {title} Rating: {rating} Id: {imdb_id} [y/N] ")
+    except KeyboardInterrupt:
+        print('\nAborted by user')
+        conn.close()
+        sys.exit(1)
+
+    if choice and choice.lower().startswith('y'):
+        insert_into_table(conn, imdb_id)
+
+    conn.close()
+
+
+if __name__ == '__main__':
+    main()
